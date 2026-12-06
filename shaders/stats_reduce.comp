@@ -1,0 +1,109 @@
+#version 460
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// subgroup-reduced post-projection diagnostics
+// pc.p0 == 0 - reset stats buffer
+// pc.p0 == 1 - reduce over level 0 MAC grid
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (pc.p0 == 0u) {
+        if (gid == 0u) {
+            maxPressBits = 0u;
+            minPressBits = 0xFFFFFFFFu;
+            maxDivBits = 0u;
+            maxSpeedBits = 0u;
+            sumAbsDiv = 0.0;
+            sumWaterKE = 0.0;
+            sumAirKE = 0.0;
+            sumWaterMass = 0.0;
+            sumAirMass = 0.0;
+            activeWaterCells = 0u;
+            activeAirCells = 0u;
+            nanCount = 0u;
+        }
+        return;
+    }
+
+    float pMax = -1e30, pMin = 1e30;
+    float dMax = 0.0, sMax = 0.0;
+    float absDiv = 0.0, wKE = 0.0, aKE = 0.0;
+    float mw = 0.0, ma = 0.0;
+    uint wCnt = 0u, aCnt = 0u, nans = 0u;
+
+    if (gid < uint(CELLS0)) {
+        int c = int(gid);
+        int x = c % NX0;
+        int t = c / NX0;
+        int y = t % NY0;
+        int z = t / NY0;
+        if (x > 0 && x < NX0 - 1 && y > 0 && y < NY0 - 1 && z > 0 && z < NZ0 - 1 && mgSolid[MG_OFF0 + c] < 0.5) {
+            float p = mgPress[MG_OFF0 + c];
+            mw = gMassW[c];
+            ma = gMassA[c];
+            int sz = NX0 * NY0;
+            float uxL = gVelX[c], uxR = gVelX[c + 1];
+            float uyB = gVelY[c], uyT = gVelY[c + NX0];
+            float uzK = gVelZ[c], uzF = gVelZ[c + sz];
+            float div = (uxR - uxL) + (uyT - uyB) + (uzF - uzK);
+            vec3 v = 0.5 * vec3(uxL + uxR, uyB + uyT, uzK + uzF);
+            float spd2 = dot(v, v);
+            float spd = sqrt(max(spd2, 0.0));
+
+            if (isnan(p) || isinf(p) || isnan(div) || isinf(div) || isnan(spd)) {
+                nans = 1u;
+                mw = 0.0;
+                ma = 0.0;
+            } else {
+                // track air-side pressure range separately from deep water hydrostatics
+                if (mw < 0.55) {
+                    pMax = p;
+                    pMin = p;
+                }
+                if (mw > 0.5) {
+                    absDiv = abs(div);
+                    dMax = absDiv;
+                    wCnt = 1u;
+                } else {
+                    aCnt = 1u;
+                }
+                sMax = spd;
+                wKE = 0.5 * mw * spd2;
+                aKE = 0.5 * ma * spd2;
+            }
+        }
+    }
+
+    pMax   = subgroupMax(pMax);
+    pMin   = subgroupMin(pMin);
+    dMax   = subgroupMax(dMax);
+    sMax   = subgroupMax(sMax);
+    absDiv = subgroupAdd(absDiv);
+    wKE    = subgroupAdd(wKE);
+    aKE    = subgroupAdd(aKE);
+    mw     = subgroupAdd(mw);
+    ma     = subgroupAdd(ma);
+    wCnt   = subgroupAdd(wCnt);
+    aCnt   = subgroupAdd(aCnt);
+    nans   = subgroupAdd(nans);
+
+    if (subgroupElect()) {
+        if (pMax > -1e20) atomicMax(maxPressBits, floatToOrderedUint(pMax));
+        if (pMin <  1e20) atomicMin(minPressBits, floatToOrderedUint(pMin));
+        if (dMax > 0.0)   atomicMax(maxDivBits, floatBitsToUint(dMax));
+        if (sMax > 0.0)   atomicMax(maxSpeedBits, floatBitsToUint(sMax));
+        if (absDiv > 0.0) atomicAdd(sumAbsDiv, absDiv);
+        if (wKE > 0.0)    atomicAdd(sumWaterKE, wKE);
+        if (aKE > 0.0)    atomicAdd(sumAirKE, aKE);
+        if (mw > 0.0)     atomicAdd(sumWaterMass, mw);
+        if (ma > 0.0)     atomicAdd(sumAirMass, ma);
+        if (wCnt > 0u)    atomicAdd(activeWaterCells, wCnt);
+        if (aCnt > 0u)    atomicAdd(activeAirCells, aCnt);
+        if (nans > 0u)    atomicAdd(nanCount, nans);
+    }
+}

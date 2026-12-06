@@ -1,0 +1,139 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// two-phase G2P FLIP/PIC transfer, pressure/foam state update, and advection
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define SAMPLE_MAC_FACE(NEW_BUF, OLD_BUF, SHIFT, OUT_NEW, OUT_OLD) {                          \
+    vec3 sp = clamp(pos - (SHIFT), vec3(0.001), maxP);                                        \
+    ivec3 sb = ivec3(floor(sp));                                                              \
+    vec3 sf = sp - vec3(sb);                                                                  \
+    vec3 so = 1.0 - sf;                                                                       \
+    int base = cellIdx0(sb.x, sb.y, sb.z);                                                    \
+    float w000 = so.x*so.y*so.z, w100 = sf.x*so.y*so.z;                                       \
+    float w010 = so.x*sf.y*so.z, w110 = sf.x*sf.y*so.z;                                       \
+    float w001 = so.x*so.y*sf.z, w101 = sf.x*so.y*sf.z;                                       \
+    float w011 = so.x*sf.y*sf.z, w111 = sf.x*sf.y*sf.z;                                       \
+    OUT_OLD = w000*OLD_BUF[base]       + w100*OLD_BUF[base+1]                                 \
+            + w010*OLD_BUF[base+sy]    + w110*OLD_BUF[base+sy+1]                              \
+            + w001*OLD_BUF[base+sz]    + w101*OLD_BUF[base+sz+1]                              \
+            + w011*OLD_BUF[base+sz+sy] + w111*OLD_BUF[base+sz+sy+1];                          \
+    OUT_NEW = w000*NEW_BUF[base]       + w100*NEW_BUF[base+1]                                 \
+            + w010*NEW_BUF[base+sy]    + w110*NEW_BUF[base+sy+1]                              \
+            + w001*NEW_BUF[base+sz]    + w101*NEW_BUF[base+sz+1]                              \
+            + w011*NEW_BUF[base+sz+sy] + w111*NEW_BUF[base+sz+sy+1];                          \
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= u.counts.x) return;
+
+    bool useA = (u.flags.w == 0u);
+    vec4 pm = useA ? posA[id] : posB[id];
+    vec4 vp = useA ? velA[id] : velB[id];
+
+    vec3 pos = pm.xyz;
+    bool isWater = (pm.w >= 0.0);
+    float dt = u.simParams.x;
+    uint scenario = u.flags.x;
+
+    const int sy = NX0;
+    const int sz = NX0 * NY0;
+    const vec3 maxP = vec3(float(NX0 - 2) - 0.001, float(NY0 - 2) - 0.001, float(NZ0 - 2) - 0.001);
+
+    // sample staggered pre-force and post-projection MAC faces
+    vec3 uOld, uNew;
+    SAMPLE_MAC_FACE(gVelX, gOldVelX, vec3(0.0, 0.5, 0.5), uNew.x, uOld.x)
+    SAMPLE_MAC_FACE(gVelY, gOldVelY, vec3(0.5, 0.0, 0.5), uNew.y, uOld.y)
+    SAMPLE_MAC_FACE(gVelZ, gOldVelZ, vec3(0.5, 0.5, 0.0), uNew.z, uOld.z)
+
+    float flipRatio = isWater ? u.solverParams.x : u.solverParams.y;
+    vec3 newVel = mix(uNew, vp.xyz + (uNew - uOld), flipRatio);
+
+    float maxSpd = u.vortParams.w;
+    float spd = length(newVel);
+    if (spd > maxSpd) {
+        newVel *= (maxSpd / spd);
+        spd = maxSpd;
+    }
+
+    // pressure gradient with Neumann reflection at solid neighbors
+    ivec3 ci = clamp(ivec3(floor(pos)), ivec3(1), ivec3(NX0 - 2, NY0 - 2, NZ0 - 2));
+    int c = cellIdx0(ci.x, ci.y, ci.z);
+    float pCell = mgPress[MG_OFF0 + c];
+    float pXp = (mgSolid[MG_OFF0 + c + 1]  < 0.5) ? mgPress[MG_OFF0 + c + 1]  : pCell;
+    float pXm = (mgSolid[MG_OFF0 + c - 1]  < 0.5) ? mgPress[MG_OFF0 + c - 1]  : pCell;
+    float pYp = (mgSolid[MG_OFF0 + c + sy] < 0.5) ? mgPress[MG_OFF0 + c + sy] : pCell;
+    float pYm = (mgSolid[MG_OFF0 + c - sy] < 0.5) ? mgPress[MG_OFF0 + c - sy] : pCell;
+    float pZp = (mgSolid[MG_OFF0 + c + sz] < 0.5) ? mgPress[MG_OFF0 + c + sz] : pCell;
+    float pZm = (mgSolid[MG_OFF0 + c - sz] < 0.5) ? mgPress[MG_OFF0 + c - sz] : pCell;
+
+    float mw = gMassW[c];
+    // subtract hydrostatic rho * g so calm deep water does not trigger shock foam
+    vec3 dynGrad = 0.5 * vec3(pXp - pXm, (pYp - pYm) - 2.0 * (mw + u.phaseParams.y) * u.simParams.z, pZp - pZm);
+    float pGrad = length(dynGrad);
+    float vortMag = gVort[c].w;
+    float smoothP = mix(vp.w, pCell, isWater ? 0.35 : 0.52);
+
+    vec3 advPos = pos + dt * (0.65 * newVel + 0.35 * uNew);
+
+    // small deterministic jitter breaks up grid-aligned banding along walls
+    uint h = pcgHash(id ^ (u.flags.z * 747796405u));
+    vec3 jitter = (vec3(float(h & 255u), float((h >> 8u) & 255u), float((h >> 16u) & 255u)) * (1.0 / 255.0) - 0.5) * 0.018;
+    advPos += jitter;
+
+    // obstacle SDF collision
+    float dObs = obstacleSDF(advPos, scenario);
+    if (dObs < 0.35) {
+        vec3 n = obstacleNormal(advPos, scenario);
+        advPos += n * (0.35 - dObs);
+        float vn = dot(newVel, n);
+        if (vn < 0.0) {
+            newVel -= (1.12 * vn) * n;
+            newVel *= 0.96;
+        }
+    }
+
+    // sealed tank walls
+    const float lo = 1.06;
+    const float hiX = float(NX0) - 1.06;
+    const float hiY = float(NY0) - 1.06;
+    const float hiZ = float(NZ0) - 1.06;
+
+    if (advPos.x < lo)  { advPos.x = lo;  if (newVel.x < 0.0) newVel.x *= -0.15; newVel.yz *= 0.985; }
+    if (advPos.x > hiX) { advPos.x = hiX; if (newVel.x > 0.0) newVel.x *= -0.15; newVel.yz *= 0.985; }
+    if (advPos.y < lo)  { advPos.y = lo;  if (newVel.y < 0.0) newVel.y *= -0.10; newVel.xz *= 0.985; }
+    if (advPos.y > hiY) { advPos.y = hiY; if (newVel.y > 0.0) newVel.y *= -0.15; newVel.xz *= 0.985; }
+    if (advPos.z < lo)  { advPos.z = lo;  if (newVel.z < 0.0) newVel.z *= -0.15; newVel.xy *= 0.985; }
+    if (advPos.z > hiZ) { advPos.z = hiZ; if (newVel.z > 0.0) newVel.z *= -0.15; newVel.xy *= 0.985; }
+
+    // signed scalar state - positive = water foam, negative = air excitation
+    float newMeta;
+    if (isWater) {
+        float freeSurf = smoothstep(0.86, 0.16, mw);
+        float splash = freeSurf * smoothstep(14.0, 48.0, spd);
+        float shear  = smoothstep(14.0, 54.0, vortMag) * smoothstep(0.92, 0.25, mw);
+        float shock  = smoothstep(140.0, 680.0, pGrad) * smoothstep(0.96, 0.30, mw) * 0.85;
+        float gen = (splash * 1.40 + shear * 1.15 + shock) * dt * 2.5;
+        float decay = exp(-dt * mix(0.75, 3.2, smoothstep(0.35, 0.88, mw)));
+        newMeta = clamp(pm.w * decay + gen, 0.001, 2.5);
+    } else {
+        float energy = -pm.w;
+        float submerged = smoothstep(0.08, 0.55, mw) * 1.85;
+        float pressExc  = smoothstep(55.0, 850.0, abs(pCell)) * 1.55 + smoothstep(25.0, 260.0, pGrad) * 1.35;
+        float flowExc   = smoothstep(7.0, 48.0, spd) * 1.05 + smoothstep(5.0, 34.0, vortMag) * 0.90;
+        float target = clamp(pressExc + flowExc + submerged, 0.001, 4.0);
+        energy = mix(energy, target, (target > energy) ? 0.42 : 0.12);
+        newMeta = -clamp(energy, 0.001, 4.0);
+    }
+
+    if (useA) {
+        posA[id] = vec4(advPos, newMeta);
+        velA[id] = vec4(newVel, smoothP);
+    } else {
+        posB[id] = vec4(advPos, newMeta);
+        velB[id] = vec4(newVel, smoothP);
+    }
+}

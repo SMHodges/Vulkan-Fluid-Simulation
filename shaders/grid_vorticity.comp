@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// cell-centered curl of velocity for vorticity confinement
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int z = int(gl_GlobalInvocationID.z);
+    if (x >= NX0 || y >= NY0 || z >= NZ0) return;
+
+    int c = cellIdx0(x, y, z);
+    if (x <= 1 || x >= NX0 - 2 || y <= 1 || y >= NY0 - 2 || z <= 1 || z >= NZ0 - 2 || mgSolid[MG_OFF0 + c] > 0.5) {
+        gVort[c] = vec4(0.0);
+        return;
+    }
+
+    int sz = NX0 * NY0;
+    vec3 uxp = gCellVel[c + 1].xyz;
+    vec3 uxm = gCellVel[c - 1].xyz;
+    vec3 uyp = gCellVel[c + NX0].xyz;
+    vec3 uym = gCellVel[c - NX0].xyz;
+    vec3 uzp = gCellVel[c + sz].xyz;
+    vec3 uzm = gCellVel[c - sz].xyz;
+
+    vec3 w = 0.5 * vec3(
+        (uyp.z - uym.z) - (uzp.y - uzm.y),
+        (uzp.x - uzm.x) - (uxp.z - uxm.z),
+        (uxp.y - uxm.y) - (uyp.x - uym.x)
+    );
+    gVort[c] = vec4(w, length(w));
+}

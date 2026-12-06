@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// subtract dt * invRho * grad(p) from MAC faces and store pressure history
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int z = int(gl_GlobalInvocationID.z);
+    if (x >= NX0 || y >= NY0 || z >= NZ0) return;
+
+    int c = cellIdx0(x, y, z);
+    int sz = NX0 * NY0;
+    float dt = u.simParams.x;
+    float maxSpd = u.vortParams.w;
+
+    float pC = mgPress[MG_OFF0 + c];
+    gPressPrev[c] = pC;
+
+    float invX = mgInvRhoX[MG_OFF0 + c];
+    gVelX[c] = (invX > 0.0 && x > 0)
+        ? clamp(gVelX[c] - dt * invX * (pC - mgPress[MG_OFF0 + c - 1]), -maxSpd, maxSpd)
+        : 0.0;
+
+    float invY = mgInvRhoY[MG_OFF0 + c];
+    gVelY[c] = (invY > 0.0 && y > 0)
+        ? clamp(gVelY[c] - dt * invY * (pC - mgPress[MG_OFF0 + c - NX0]), -maxSpd, maxSpd)
+        : 0.0;
+
+    float invZ = mgInvRhoZ[MG_OFF0 + c];
+    gVelZ[c] = (invZ > 0.0 && z > 0)
+        ? clamp(gVelZ[c] - dt * invZ * (pC - mgPress[MG_OFF0 + c - sz]), -maxSpd, maxSpd)
+        : 0.0;
+}

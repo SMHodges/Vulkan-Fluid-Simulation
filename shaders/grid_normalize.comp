@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// pc.p0 == 0 - normalize P2G momentum into cell velocities and stamp solid flags
+// pc.p0 == 1 - snapshot pre-force mass-weighted staggered MAC face velocities
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int z = int(gl_GlobalInvocationID.z);
+    if (x >= NX0 || y >= NY0 || z >= NZ0) return;
+
+    int c = cellIdx0(x, y, z);
+
+    if (pc.p0 == 0u) {
+        bool solid = isSolidCell0(x, y, z, u.flags.x);
+        mgSolid[MG_OFF0 + c] = solid ? 1.0 : 0.0;
+
+        if (solid) {
+            gCellVel[c] = vec4(0.0, 0.0, 0.0, 1e6);
+            return;
+        }
+
+        float mw = gMassW[c];
+        float ma = gMassA[c];
+        float mTot = mw + ma;
+        float rhoAir = u.phaseParams.y;
+
+        // background air floor avoids vacuum divide-by-zero
+        float rhoMin = rhoAir * 0.45;
+        float rho = clamp(mw + max(ma, rhoMin), rhoMin, 2.5);
+
+        vec3 vel;
+        if (mTot > rhoAir * 0.08) {
+            vel = vec3(gMomX[c], gMomY[c], gMomZ[c]) / mTot;
+            float trust = clamp(mTot / (rhoAir * 0.45), 0.0, 1.0);
+            vel = mix(gCellVel[c].xyz * 0.96, vel, trust);
+        } else {
+            vel = gCellVel[c].xyz * 0.92;
+        }
+
+        float maxSpd = u.vortParams.w;
+        float spd = length(vel);
+        if (spd > maxSpd) vel *= (maxSpd / spd);
+
+        gCellVel[c] = vec4(vel, rho);
+    } else {
+        // face i sits between cell i-1 and cell i along each axis
+        bool sC = (mgSolid[MG_OFF0 + c] > 0.5);
+        vec4 vc = gCellVel[c];
+        float airFloor = u.phaseParams.y * 0.15;
+        float mC = gMassW[c] + max(gMassA[c], airFloor);
+
+        if (x > 0 && !sC && mgSolid[MG_OFF0 + c - 1] < 0.5) {
+            float mL = gMassW[c - 1] + max(gMassA[c - 1], airFloor);
+            gOldVelX[c] = (vc.x * mC + gCellVel[c - 1].x * mL) / (mC + mL);
+        } else {
+            gOldVelX[c] = 0.0;
+        }
+
+        if (y > 0 && !sC && mgSolid[MG_OFF0 + c - NX0] < 0.5) {
+            float mB = gMassW[c - NX0] + max(gMassA[c - NX0], airFloor);
+            gOldVelY[c] = (vc.y * mC + gCellVel[c - NX0].y * mB) / (mC + mB);
+        } else {
+            gOldVelY[c] = 0.0;
+        }
+
+        int sz = NX0 * NY0;
+        if (z > 0 && !sC && mgSolid[MG_OFF0 + c - sz] < 0.5) {
+            float mK = gMassW[c - sz] + max(gMassA[c - sz], airFloor);
+            gOldVelZ[c] = (vc.z * mC + gCellVel[c - sz].z * mK) / (mC + mK);
+        } else {
+            gOldVelZ[c] = 0.0;
+        }
+    }
+}

@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// clear compute framebuffer targets before particle splatting
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint W = u.counts.z;
+    uint H = u.counts.w;
+    if (x >= W || y >= H) return;
+
+    uint px = x + y * W;
+    rDepthA[px]   = 0x7F7FFFFFu; // +FLT_MAX
+    rDepthB[px]   = 0x7F7FFFFFu;
+    rThick[px]    = 0.0;
+    rThickB[px]   = 0.0;
+    rSurfMeta[px] = 0xFFFFFFFFu;
+
+    uint p3 = px * 3u;
+    rAirFront[p3 + 0u] = 0.0;
+    rAirFront[p3 + 1u] = 0.0;
+    rAirFront[p3 + 2u] = 0.0;
+    rAirBack[p3 + 0u]  = 0.0;
+    rAirBack[p3 + 1u]  = 0.0;
+    rAirBack[p3 + 2u]  = 0.0;
+}

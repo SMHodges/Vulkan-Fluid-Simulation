@@ -1,0 +1,193 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// pc.p0 == 0 - apply gravity, vorticity, and nozzle forces to MAC faces and build invRho
+// pc.p0 == 1 - assemble staggered divergence, acoustic Helmholtz diagonal, RHS, and warm-start
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+
+vec3 evalNozzleForce(vec3 pos, vec4 nPos, vec4 nDir, float alphaW) {
+    float strength = nDir.w;
+    if (abs(strength) < 1e-4) return vec3(0.0);
+
+    vec3 rel = pos - nPos.xyz;
+    float radius = max(nPos.w, 1.0);
+
+    if (strength > 0.0) {
+        // conical air jet along nozzle direction
+        vec3 dir = normalize(nDir.xyz + vec3(1e-6));
+        float along = dot(rel, dir);
+        if (along < -radius * 0.7 || along > radius * 6.8) return vec3(0.0);
+        vec3 perp = rel - dir * along;
+        float coneR = radius * (0.85 + max(along, 0.0) * 0.16);
+        float radialW = exp(-dot(perp, perp) / (coneR * coneR * 0.58));
+        float axialW = smoothstep(-radius * 0.7, radius * 0.25, along) * exp(-max(along, 0.0) / (radius * 4.2));
+        return dir * (strength * radialW * axialW * mix(1.0, 0.48, alphaW));
+    } else {
+        // low-pressure suction vortex
+        float dist2 = dot(rel, rel);
+        float R = radius * 2.6;
+        if (dist2 > R * R * 2.5) return vec3(0.0);
+        float w = exp(-dist2 / (R * R * 0.55));
+        vec3 axis = normalize(nDir.xyz + vec3(0.0, 1.0, 0.0));
+        vec3 radVec = rel - axis * dot(rel, axis);
+        float rLen = length(radVec);
+        vec3 inward = (rLen > 0.25) ? (-radVec / rLen) : vec3(0.0);
+        vec3 tang = cross(axis, -inward);
+        return (inward * 0.55 + tang * 0.85 + vec3(0.0, 0.95, 0.0)) * ((-strength) * w * mix(1.0, 0.45, alphaW));
+    }
+}
+
+float evalNozzlePressSource(vec3 pos, vec4 nPos, vec4 nDir) {
+    float strength = nDir.w;
+    if (abs(strength) < 1e-4) return 0.0;
+
+    vec3 rel = pos - nPos.xyz;
+    float r = max(nPos.w, 1.0) * 1.1;
+    if (strength > 0.0) {
+        vec3 dir = normalize(nDir.xyz + vec3(1e-6));
+        float along = dot(rel, dir);
+        if (along < -r || along > r * 3.8) return 0.0;
+        vec3 pShift = rel - dir * clamp(along, 0.0, r * 2.2);
+        float d2 = dot(pShift, pShift);
+        if (d2 > r * r * 5.0) return 0.0;
+        return strength * 0.14 * exp(-d2 / (r * r * 0.55)) * exp(-max(along, 0.0) / (r * 2.4));
+    } else {
+        float d2 = dot(rel, rel);
+        if (d2 > r * r * 6.0) return 0.0;
+        return strength * 0.22 * exp(-d2 / (r * r * 0.7));
+    }
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int z = int(gl_GlobalInvocationID.z);
+    if (x >= NX0 || y >= NY0 || z >= NZ0) return;
+
+    int c = cellIdx0(x, y, z);
+    int sz = NX0 * NY0;
+    float dt = u.simParams.x;
+    float t  = u.simParams.y;
+    float g  = u.simParams.z;
+    float cs = u.simParams.w;
+    float rhoAir = u.phaseParams.y;
+    uint scenario = u.flags.x;
+    bool sC = (mgSolid[MG_OFF0 + c] > 0.5);
+
+    if (pc.p0 == 0u) {
+        vec3 vortAcc = vec3(0.0);
+        float alphaWC = clamp(gMassW[c], 0.0, 1.0);
+
+        if (!sC && x > 1 && x < NX0 - 2 && y > 1 && y < NY0 - 2 && z > 1 && z < NZ0 - 2) {
+            vec3 gradMag = 0.5 * vec3(
+                gVort[c + 1].w - gVort[c - 1].w,
+                gVort[c + NX0].w - gVort[c - NX0].w,
+                gVort[c + sz].w - gVort[c - sz].w
+            );
+            float gl = length(gradMag);
+            if (gl > 1e-4) {
+                float eps = mix(u.vortParams.y, u.vortParams.x, alphaWC);
+                vortAcc = eps * cross(gradMag / gl, gVort[c].xyz);
+                float vm = length(vortAcc);
+                if (vm > 180.0) vortAcc *= (180.0 / vm);
+            }
+        }
+
+        vec3 cellPos = vec3(float(x) + 0.5, float(y) + 0.5, float(z) + 0.5);
+        vec3 extAcc = vortAcc
+                    + evalNozzleForce(cellPos, u.nozzlePos, u.nozzleDir, alphaWC)
+                    + evalNozzleForce(cellPos, u.nozzlePos2, u.nozzleDir2, alphaWC);
+
+        // blowout floor vent jets
+        if (scenario == 1u && y >= 1 && y <= 24) {
+            float d1 = length(cellPos.xz - vec2(96.0, 56.0));
+            float d2 = length(cellPos.xz - vec2(52.0, 56.0));
+            float d3 = length(cellPos.xz - vec2(140.0, 56.0));
+            float j1 = exp(-(d1 * d1) / 115.0) * smoothstep(24.0, 2.0, float(y)) * 420.0 * (0.78 + 0.22 * sin(t * 9.5));
+            float j2 = exp(-(d2 * d2) / 48.0)  * smoothstep(20.0, 2.0, float(y)) * 310.0 * (0.78 + 0.22 * sin(t * 11.0 + 1.8));
+            float j3 = exp(-(d3 * d3) / 48.0)  * smoothstep(20.0, 2.0, float(y)) * 310.0 * (0.78 + 0.22 * sin(t * 11.0 + 3.6));
+            extAcc.y += (j1 + j2 + j3) * mix(1.0, 0.52, alphaWC);
+        }
+
+        float rhoC = gCellVel[c].w;
+        float rhoMin = rhoAir * 0.45;
+        float maxSpd = u.vortParams.w;
+
+        if (x > 0 && !sC && mgSolid[MG_OFF0 + c - 1] < 0.5) {
+            mgInvRhoX[MG_OFF0 + c] = 1.0 / max(0.5 * (rhoC + gCellVel[c - 1].w), rhoMin);
+            gVelX[c] = clamp(gOldVelX[c] + dt * extAcc.x, -maxSpd, maxSpd);
+        } else {
+            mgInvRhoX[MG_OFF0 + c] = 0.0;
+            gVelX[c] = 0.0;
+        }
+
+        // gravity is uniform across both phases - buoyancy falls out of variable-density projection
+        if (y > 0 && !sC && mgSolid[MG_OFF0 + c - NX0] < 0.5) {
+            mgInvRhoY[MG_OFF0 + c] = 1.0 / max(0.5 * (rhoC + gCellVel[c - NX0].w), rhoMin);
+            gVelY[c] = clamp(gOldVelY[c] + dt * (g + extAcc.y), -maxSpd, maxSpd);
+        } else {
+            mgInvRhoY[MG_OFF0 + c] = 0.0;
+            gVelY[c] = 0.0;
+        }
+
+        if (z > 0 && !sC && mgSolid[MG_OFF0 + c - sz] < 0.5) {
+            mgInvRhoZ[MG_OFF0 + c] = 1.0 / max(0.5 * (rhoC + gCellVel[c - sz].w), rhoMin);
+            gVelZ[c] = clamp(gOldVelZ[c] + dt * extAcc.z, -maxSpd, maxSpd);
+        } else {
+            mgInvRhoZ[MG_OFF0 + c] = 0.0;
+            gVelZ[c] = 0.0;
+        }
+    } else {
+        if (sC || x >= NX0 - 1 || y >= NY0 - 1 || z >= NZ0 - 1) {
+            mgDiagBeta[MG_OFF0 + c] = 0.0;
+            mgRhs[MG_OFF0 + c] = 0.0;
+            mgPress[MG_OFF0 + c] = 0.0;
+            return;
+        }
+
+        float div = (gVelX[c + 1] - gVelX[c])
+                  + (gVelY[c + NX0] - gVelY[c])
+                  + (gVelZ[c + sz] - gVelZ[c]);
+
+        float mw = gMassW[c];
+        float ma = gMassA[c];
+        float alphaW = smoothstep(0.08, 0.72, mw);
+
+        // semi-implicit Helmholtz term - acoustic wave propagation in air, near-incompressible in water
+        float airBeta = 1.0 / max(rhoAir * cs * cs * dt * dt, 1e-4);
+        float beta = mix(airBeta, 0.0015, alphaW);
+        mgDiagBeta[MG_OFF0 + c] = beta;
+
+        // gentle damping keeps baseline pressure bounded in the sealed tank
+        float pPrev = gPressPrev[c] * u.vortParams.z;
+
+        // ideal-gas EOS restoring term for trapped air pockets and vacuum wakes
+        float airVolFrac = max(1.0 - clamp(mw, 0.0, 0.92), 0.12);
+        float airRatio = clamp(ma / max(rhoAir * airVolFrac, 1e-5), 0.25, 3.2);
+        float pEosAir = (airRatio - 1.0) * (rhoAir * cs * cs * 0.55);
+        float pRef = mix(pPrev, pEosAir, u.solverParams.w * (1.0 - alphaW));
+
+        // positive-only liquid volume correction avoids artificial clumping at the free surface
+        float sVolWater = (u.solverParams.z / dt) * clamp(mw - 1.0, 0.0, 1.25) * smoothstep(0.35, 0.85, mw);
+
+        vec3 cellPos = vec3(float(x) + 0.5, float(y) + 0.5, float(z) + 0.5);
+        float sNozzle = evalNozzlePressSource(cellPos, u.nozzlePos, u.nozzleDir)
+                      + evalNozzlePressSource(cellPos, u.nozzlePos2, u.nozzleDir2);
+
+        if (scenario == 1u && y >= 1 && y <= 14) {
+            float d1 = length(cellPos.xz - vec2(96.0, 56.0));
+            float d2 = length(cellPos.xz - vec2(52.0, 56.0));
+            float d3 = length(cellPos.xz - vec2(140.0, 56.0));
+            float early = 1.0 + 1.6 * exp(-t * 1.1);
+            sNozzle += 58.0 * early * (0.75 + 0.25 * sin(t * 9.5)) * exp(-(d1 * d1) / 110.0) * smoothstep(14.0, 2.0, float(y));
+            sNozzle += 40.0 * early * exp(-(d2 * d2) / 46.0) * smoothstep(12.0, 2.0, float(y));
+            sNozzle += 40.0 * early * exp(-(d3 * d3) / 46.0) * smoothstep(12.0, 2.0, float(y));
+        }
+
+        // SPD system - beta * p + sum_f (1 / rho_f) * (p_c - p_f) = rhs
+        mgRhs[MG_OFF0 + c] = (-div / dt) + beta * pRef + sVolWater + (sNozzle / dt);
+        mgPress[MG_OFF0 + c] = clamp(gPressPrev[c] * 0.86, -45000.0, 45000.0);
+    }
+}

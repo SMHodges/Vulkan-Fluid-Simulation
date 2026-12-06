@@ -1,0 +1,92 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// spatial counting sort into 48x28x28 macro-bins
+// pc.p0 = stage
+//   0 - clear bin counts and block sums
+//   1 - count particles from src ping-pong (pc.p1 = 0 -> A, 1 -> B)
+//   2 - local exclusive scan per 256-bin block
+//   3 - scan block sums (single workgroup)
+//   4 - add scanned block sums into bin offsets and cursors
+//   5 - scatter particles src -> dst
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared uint sData[256];
+
+void main() {
+    uint stage = pc.p0;
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint wgid = gl_WorkGroupID.x;
+
+    if (stage == 0u) {
+        if (gid < uint(NUM_BINS_PAD)) binCounts[gid] = 0u;
+        if (gid < 256u) blockSums[gid] = 0u;
+        return;
+    }
+
+    if (stage == 1u) {
+        if (gid >= u.counts.x) return;
+        vec4 pm = (pc.p1 == 0u) ? posA[gid] : posB[gid];
+        atomicAdd(binCounts[spatialBin(pm.xyz)], 1u);
+        return;
+    }
+
+    if (stage == 2u) {
+        uint val = (gid < uint(NUM_BINS_PAD)) ? binCounts[gid] : 0u;
+        sData[lid] = val;
+        barrier();
+
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            uint t = (lid >= offset) ? sData[lid - offset] : 0u;
+            barrier();
+            sData[lid] += t;
+            barrier();
+        }
+        if (gid < uint(NUM_BINS_PAD)) binOffsets[gid] = sData[lid] - val;
+        if (lid == 255u && wgid < 256u) blockSums[wgid] = sData[255];
+        return;
+    }
+
+    if (stage == 3u) {
+        uint val = (lid < uint(SORT_BLOCKS)) ? blockSums[lid] : 0u;
+        sData[lid] = val;
+        barrier();
+
+        for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+            uint t = (lid >= offset) ? sData[lid - offset] : 0u;
+            barrier();
+            sData[lid] += t;
+            barrier();
+        }
+        blockSums[lid] = sData[lid] - val;
+        return;
+    }
+
+    if (stage == 4u) {
+        if (gid >= uint(NUM_BINS_PAD)) return;
+        uint off = binOffsets[gid] + blockSums[wgid];
+        binOffsets[gid] = off;
+        binCursors[gid] = off;
+        return;
+    }
+
+    if (stage == 5u) {
+        if (gid >= u.counts.x) return;
+        if (pc.p1 == 0u) {
+            vec4 pm = posA[gid];
+            vec4 vp = velA[gid];
+            uint dst = atomicAdd(binCursors[spatialBin(pm.xyz)], 1u);
+            posB[dst] = pm;
+            velB[dst] = vp;
+        } else {
+            vec4 pm = posB[gid];
+            vec4 vp = velB[gid];
+            uint dst = atomicAdd(binCursors[spatialBin(pm.xyz)], 1u);
+            posA[dst] = pm;
+            velA[dst] = vp;
+        }
+    }
+}

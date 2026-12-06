@@ -1,0 +1,180 @@
+#version 460
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// two-phase P2G trilinear scatter
+// pc.p0 == 0 - shared-memory 6x6x6 tiled scatter (1 workgroup per 4x4x4 bin)
+//              falls back to global atomics for particles that drifted past the halo
+// pc.p0 == 1 - direct global atomic scatter (fallback or A/B baseline)
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const int TILE_DIM = 6;
+const int TILE_CELLS = TILE_DIM * TILE_DIM * TILE_DIM; // 216 cells (4,320 bytes total)
+
+shared float sMassW[TILE_CELLS];
+shared float sMassA[TILE_CELLS];
+shared float sMomX[TILE_CELLS];
+shared float sMomY[TILE_CELLS];
+shared float sMomZ[TILE_CELLS];
+
+void scatterGlobal(ivec3 b, vec3 f, bool isWater, float mass, vec3 mom) {
+    vec3 o = 1.0 - f;
+    int base = cellIdx0(b.x, b.y, b.z);
+    const int sy = NX0;
+    const int sz = NX0 * NY0;
+
+    float w000 = o.x * o.y * o.z, w100 = f.x * o.y * o.z;
+    float w010 = o.x * f.y * o.z, w110 = f.x * f.y * o.z;
+    float w001 = o.x * o.y * f.z, w101 = f.x * o.y * f.z;
+    float w011 = o.x * f.y * f.z, w111 = f.x * f.y * f.z;
+
+    int c000 = base,          c100 = base + 1;
+    int c010 = base + sy,     c110 = base + sy + 1;
+    int c001 = base + sz,     c101 = base + sz + 1;
+    int c011 = base + sz + sy, c111 = base + sz + sy + 1;
+
+    if (isWater) {
+        atomicAdd(gMassW[c000], w000 * mass); atomicAdd(gMassW[c100], w100 * mass);
+        atomicAdd(gMassW[c010], w010 * mass); atomicAdd(gMassW[c110], w110 * mass);
+        atomicAdd(gMassW[c001], w001 * mass); atomicAdd(gMassW[c101], w101 * mass);
+        atomicAdd(gMassW[c011], w011 * mass); atomicAdd(gMassW[c111], w111 * mass);
+    } else {
+        atomicAdd(gMassA[c000], w000 * mass); atomicAdd(gMassA[c100], w100 * mass);
+        atomicAdd(gMassA[c010], w010 * mass); atomicAdd(gMassA[c110], w110 * mass);
+        atomicAdd(gMassA[c001], w001 * mass); atomicAdd(gMassA[c101], w101 * mass);
+        atomicAdd(gMassA[c011], w011 * mass); atomicAdd(gMassA[c111], w111 * mass);
+    }
+
+    atomicAdd(gMomX[c000], w000 * mom.x); atomicAdd(gMomY[c000], w000 * mom.y); atomicAdd(gMomZ[c000], w000 * mom.z);
+    atomicAdd(gMomX[c100], w100 * mom.x); atomicAdd(gMomY[c100], w100 * mom.y); atomicAdd(gMomZ[c100], w100 * mom.z);
+    atomicAdd(gMomX[c010], w010 * mom.x); atomicAdd(gMomY[c010], w010 * mom.y); atomicAdd(gMomZ[c010], w010 * mom.z);
+    atomicAdd(gMomX[c110], w110 * mom.x); atomicAdd(gMomY[c110], w110 * mom.y); atomicAdd(gMomZ[c110], w110 * mom.z);
+    atomicAdd(gMomX[c001], w001 * mom.x); atomicAdd(gMomY[c001], w001 * mom.y); atomicAdd(gMomZ[c001], w001 * mom.z);
+    atomicAdd(gMomX[c101], w101 * mom.x); atomicAdd(gMomY[c101], w101 * mom.y); atomicAdd(gMomZ[c101], w101 * mom.z);
+    atomicAdd(gMomX[c011], w011 * mom.x); atomicAdd(gMomY[c011], w011 * mom.y); atomicAdd(gMomZ[c011], w011 * mom.z);
+    atomicAdd(gMomX[c111], w111 * mom.x); atomicAdd(gMomY[c111], w111 * mom.y); atomicAdd(gMomZ[c111], w111 * mom.z);
+}
+
+void main() {
+    const vec3 maxP = vec3(float(NX0 - 2) - 0.001, float(NY0 - 2) - 0.001, float(NZ0 - 2) - 0.001);
+    bool useA = (u.flags.w == 0u);
+
+    if (pc.p0 == 1u) {
+        uint id = gl_GlobalInvocationID.x;
+        if (id >= u.counts.x) return;
+        vec4 pm = useA ? posA[id] : posB[id];
+        vec4 vp = useA ? velA[id] : velB[id];
+        vec3 p = clamp(pm.xyz - 0.5, vec3(0.001), maxP);
+        ivec3 b = ivec3(floor(p));
+        bool isWater = (pm.w >= 0.0);
+        float mass = isWater ? u.phaseParams.z : u.phaseParams.w;
+        scatterGlobal(b, p - vec3(b), isWater, mass, vp.xyz * mass);
+        return;
+    }
+
+    uint binId = gl_WorkGroupID.x;
+    if (binId >= uint(NUM_BINS)) return;
+
+    uint count = binCounts[binId];
+    if (count == 0u) return;
+
+    uint start = binOffsets[binId];
+    uint end = start + count;
+    uint lid = gl_LocalInvocationID.x;
+
+    for (uint s = lid; s < uint(TILE_CELLS); s += 128u) {
+        sMassW[s] = 0.0;
+        sMassA[s] = 0.0;
+        sMomX[s]  = 0.0;
+        sMomY[s]  = 0.0;
+        sMomZ[s]  = 0.0;
+    }
+    barrier();
+
+    int bx = int(binId % uint(BX));
+    int tmp = int(binId / uint(BX));
+    int by = tmp % BY;
+    int bz = tmp / BY;
+
+    // bin spans [4*b..4*b+4) - the -0.5 cell center shift pushes the 2x2x2 stencil into [4*b-1..4*b+4]
+    ivec3 tileOrigin = ivec3(bx * 4 - 1, by * 4 - 1, bz * 4 - 1);
+
+    for (uint id = start + lid; id < end; id += 128u) {
+        vec4 pm = useA ? posA[id] : posB[id];
+        vec4 vp = useA ? velA[id] : velB[id];
+
+        vec3 p = clamp(pm.xyz - 0.5, vec3(0.001), maxP);
+        ivec3 b = ivec3(floor(p));
+        vec3 f = p - vec3(b);
+
+        bool isWater = (pm.w >= 0.0);
+        float mass = isWater ? u.phaseParams.z : u.phaseParams.w;
+        vec3 mom = vp.xyz * mass;
+
+        ivec3 loc = b - tileOrigin;
+        if (all(greaterThanEqual(loc, ivec3(0))) && all(lessThanEqual(loc, ivec3(4)))) {
+            vec3 o = 1.0 - f;
+            int lb = loc.x + TILE_DIM * (loc.y + TILE_DIM * loc.z);
+            const int lsy = TILE_DIM;
+            const int lsz = TILE_DIM * TILE_DIM;
+
+            float w000 = o.x * o.y * o.z, w100 = f.x * o.y * o.z;
+            float w010 = o.x * f.y * o.z, w110 = f.x * f.y * o.z;
+            float w001 = o.x * o.y * f.z, w101 = f.x * o.y * f.z;
+            float w011 = o.x * f.y * f.z, w111 = f.x * f.y * f.z;
+
+            int t0 = lb,           t1 = lb + 1;
+            int t2 = lb + lsy,     t3 = lb + lsy + 1;
+            int t4 = lb + lsz,     t5 = lb + lsz + 1;
+            int t6 = lb + lsz + lsy, t7 = lb + lsz + lsy + 1;
+
+            if (isWater) {
+                atomicAdd(sMassW[t0], w000 * mass); atomicAdd(sMassW[t1], w100 * mass);
+                atomicAdd(sMassW[t2], w010 * mass); atomicAdd(sMassW[t3], w110 * mass);
+                atomicAdd(sMassW[t4], w001 * mass); atomicAdd(sMassW[t5], w101 * mass);
+                atomicAdd(sMassW[t6], w011 * mass); atomicAdd(sMassW[t7], w111 * mass);
+            } else {
+                atomicAdd(sMassA[t0], w000 * mass); atomicAdd(sMassA[t1], w100 * mass);
+                atomicAdd(sMassA[t2], w010 * mass); atomicAdd(sMassA[t3], w110 * mass);
+                atomicAdd(sMassA[t4], w001 * mass); atomicAdd(sMassA[t5], w101 * mass);
+                atomicAdd(sMassA[t6], w011 * mass); atomicAdd(sMassA[t7], w111 * mass);
+            }
+            atomicAdd(sMomX[t0], w000 * mom.x); atomicAdd(sMomY[t0], w000 * mom.y); atomicAdd(sMomZ[t0], w000 * mom.z);
+            atomicAdd(sMomX[t1], w100 * mom.x); atomicAdd(sMomY[t1], w100 * mom.y); atomicAdd(sMomZ[t1], w100 * mom.z);
+            atomicAdd(sMomX[t2], w010 * mom.x); atomicAdd(sMomY[t2], w010 * mom.y); atomicAdd(sMomZ[t2], w010 * mom.z);
+            atomicAdd(sMomX[t3], w110 * mom.x); atomicAdd(sMomY[t3], w110 * mom.y); atomicAdd(sMomZ[t3], w110 * mom.z);
+            atomicAdd(sMomX[t4], w001 * mom.x); atomicAdd(sMomY[t4], w001 * mom.y); atomicAdd(sMomZ[t4], w001 * mom.z);
+            atomicAdd(sMomX[t5], w101 * mom.x); atomicAdd(sMomY[t5], w101 * mom.y); atomicAdd(sMomZ[t5], w101 * mom.z);
+            atomicAdd(sMomX[t6], w011 * mom.x); atomicAdd(sMomY[t6], w011 * mom.y); atomicAdd(sMomZ[t6], w011 * mom.z);
+            atomicAdd(sMomX[t7], w111 * mom.x); atomicAdd(sMomY[t7], w111 * mom.y); atomicAdd(sMomZ[t7], w111 * mom.z);
+        } else {
+            scatterGlobal(b, f, isWater, mass, mom);
+        }
+    }
+
+    barrier();
+
+    // flush non-zero tile entries once to global buffers
+    for (uint s = lid; s < uint(TILE_CELLS); s += 128u) {
+        float mw = sMassW[s];
+        float ma = sMassA[s];
+        if (mw == 0.0 && ma == 0.0) continue;
+
+        int lx = int(s % uint(TILE_DIM));
+        int lt = int(s / uint(TILE_DIM));
+        int ly = lt % TILE_DIM;
+        int lz = lt / TILE_DIM;
+        ivec3 gp = tileOrigin + ivec3(lx, ly, lz);
+        if (any(lessThan(gp, ivec3(0))) || any(greaterThanEqual(gp, ivec3(NX0, NY0, NZ0)))) continue;
+
+        int gc = cellIdx0(gp.x, gp.y, gp.z);
+        if (mw != 0.0) atomicAdd(gMassW[gc], mw);
+        if (ma != 0.0) atomicAdd(gMassA[gc], ma);
+        float mx = sMomX[s], my = sMomY[s], mz = sMomZ[s];
+        if (mx != 0.0) atomicAdd(gMomX[gc], mx);
+        if (my != 0.0) atomicAdd(gMomY[gc], my);
+        if (mz != 0.0) atomicAdd(gMomZ[gc], mz);
+    }
+}

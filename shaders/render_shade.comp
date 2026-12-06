@@ -1,0 +1,645 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// full-resolution fluid + air pressure compositor and shader HUD
+// shades tank walls, SDF obstacle, Beer-Lambert water with SSS and GGX specular,
+// volumetric air pressure field, cutaway isobar slice, ACES tonemap, and 5x7 font overlay
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+const vec3 TANK_MIN = vec3(1.0, 1.0, 1.0);
+const vec3 TANK_MAX = vec3(float(NX0 - 1), float(NY0 - 1), float(NZ0 - 1));
+const vec3 KEY_LIGHT_DIR = normalize(vec3(0.46, 0.78, 0.42));
+const vec3 RIM_LIGHT_DIR = normalize(vec3(-0.62, 0.45, -0.64));
+
+// packed 5x7 bitmap font for ASCII 32..93 (index 62 = '|')
+// rows 0..5 stored in .x as 5-bit slices, row 6 in .y
+const uvec2 FONT_5X7[64] = uvec2[64](
+    uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u),
+    uvec2(0x00000000u,0x00u), uvec2(0x26B21359u,0x00u), uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u),
+    uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u), uvec2(0x084F9080u,0x00u),
+    uvec2(0x08000000u,0x08u), uvec2(0x000F8000u,0x00u), uvec2(0x00000000u,0x04u), uvec2(0x20820820u,0x00u),
+    uvec2(0x239ACE2Eu,0x0Eu), uvec2(0x08421184u,0x0Eu), uvec2(0x2083062Eu,0x1Fu), uvec2(0x2213062Eu,0x0Eu),
+    uvec2(0x05F928C2u,0x02u), uvec2(0x2210FA1Fu,0x0Eu), uvec2(0x231F4106u,0x0Eu), uvec2(0x1082083Fu,0x08u),
+    uvec2(0x2317462Eu,0x0Eu), uvec2(0x0417C62Eu,0x0Cu), uvec2(0x08001000u,0x00u), uvec2(0x00000000u,0x00u),
+    uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u), uvec2(0x00000000u,0x00u),
+    uvec2(0x00000000u,0x00u), uvec2(0x231FC62Eu,0x11u), uvec2(0x231F463Eu,0x1Eu), uvec2(0x2308422Eu,0x0Eu),
+    uvec2(0x2518C65Cu,0x1Cu), uvec2(0x210E421Fu,0x1Fu), uvec2(0x210E421Fu,0x10u), uvec2(0x231BC22Eu,0x0Eu),
+    uvec2(0x231FC631u,0x11u), uvec2(0x0842108Eu,0x0Eu), uvec2(0x24210847u,0x0Cu), uvec2(0x254C5251u,0x11u),
+    uvec2(0x21084210u,0x1Fu), uvec2(0x2318D771u,0x11u), uvec2(0x2319D731u,0x11u), uvec2(0x2318C62Eu,0x0Eu),
+    uvec2(0x210F463Eu,0x10u), uvec2(0x2558C62Eu,0x0Du), uvec2(0x254F463Eu,0x11u), uvec2(0x0217420Fu,0x0Fu),
+    uvec2(0x0842109Fu,0x04u), uvec2(0x2318C631u,0x0Eu), uvec2(0x1518C631u,0x04u), uvec2(0x3758C631u,0x11u),
+    uvec2(0x14A22951u,0x11u), uvec2(0x08422A31u,0x04u), uvec2(0x2082083Fu,0x1Fu), uvec2(0x1084210Eu,0x0Eu),
+    uvec2(0x00000000u,0x00u), uvec2(0x0421084Eu,0x0Eu), uvec2(0x08421084u,0x04u), uvec2(0x00000000u,0x00u)
+);
+
+vec2 intersectBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax) {
+    vec3 invD = 1.0 / (rd + vec3(equal(rd, vec3(0.0))) * 1e-8);
+    vec3 t0 = (bmin - ro) * invD;
+    vec3 t1 = (bmax - ro) * invD;
+    vec3 tmin = min(t0, t1);
+    vec3 tmax = max(t0, t1);
+    return vec2(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
+}
+
+float sampleWaterMass(vec3 p) {
+    if (any(lessThan(p, vec3(1.0))) || any(greaterThanEqual(p, vec3(float(NX0 - 2), float(NY0 - 2), float(NZ0 - 2))))) {
+        return 0.0;
+    }
+    ivec3 b = ivec3(floor(p));
+    vec3 f = p - vec3(b);
+    int base = cellIdx0(b.x, b.y, b.z);
+    int sy = NX0, sz = NX0 * NY0;
+    float c00 = mix(gMassW[base], gMassW[base + 1], f.x);
+    float c10 = mix(gMassW[base + sy], gMassW[base + sy + 1], f.x);
+    float c01 = mix(gMassW[base + sz], gMassW[base + sz + 1], f.x);
+    float c11 = mix(gMassW[base + sz + sy], gMassW[base + sz + sy + 1], f.x);
+    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+
+float samplePressKpa(vec3 p) {
+    if (any(lessThan(p, vec3(1.2))) || any(greaterThanEqual(p, vec3(float(NX0 - 2.2), float(NY0 - 2.2), float(NZ0 - 2.2))))) {
+        return 0.0;
+    }
+    ivec3 b = ivec3(floor(p));
+    vec3 f = p - vec3(b);
+    int base = MG_OFF0 + cellIdx0(b.x, b.y, b.z);
+    int sy = NX0, sz = NX0 * NY0;
+    float c00 = mix(mgPress[base], mgPress[base + 1], f.x);
+    float c10 = mix(mgPress[base + sy], mgPress[base + sy + 1], f.x);
+    float c01 = mix(mgPress[base + sz], mgPress[base + sz + 1], f.x);
+    float c11 = mix(mgPress[base + sz + sy], mgPress[base + sz + sy + 1], f.x);
+    float pSim = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+    float airHydro = u.phaseParams.y * abs(u.simParams.z) * (56.0 - p.y);
+    return pressToKpa(pSim - airHydro);
+}
+
+float traceShadow(vec3 p, vec3 ldir, uint scenario, int steps) {
+    float occ = 0.0;
+    float t = 1.6;
+    float dt = 5.2;
+    for (int i = 0; i < steps; ++i) {
+        vec3 q = p + ldir * t;
+        if (any(lessThan(q, TANK_MIN)) || any(greaterThan(q, TANK_MAX))) break;
+        if (obstacleSDF(q, scenario) < 0.0) return 0.16;
+        occ += clamp(sampleWaterMass(q), 0.0, 1.1) * dt * 0.042;
+        if (occ > 2.2) break;
+        t += dt;
+        dt *= 1.18;
+    }
+    return mix(0.08, 1.0, exp(-occ * 1.35));
+}
+
+float traceObstacle(vec3 ro, vec3 rd, float tMin, float tMax, uint scenario) {
+    float t = max(tMin, 0.1);
+    for (int i = 0; i < 48; ++i) {
+        float d = obstacleSDF(ro + rd * t, scenario);
+        if (d < 0.08) return t;
+        t += max(d, 0.35);
+        if (t > tMax) break;
+    }
+    return 1e9;
+}
+
+vec3 sampleStudioEnv(vec3 r) {
+    float up = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 base = mix(vec3(0.015, 0.025, 0.042), vec3(0.075, 0.135, 0.215), pow(up, 1.25));
+
+    float boxTop = smoothstep(0.55, 0.88, r.y) * smoothstep(0.75, 0.20, abs(r.z)) * smoothstep(0.95, 0.35, abs(r.x - 0.15));
+    base += vec3(1.45, 1.48, 1.55) * boxTop * 0.85;
+    base += vec3(2.2, 2.08, 1.92) * pow(max(dot(r, KEY_LIGHT_DIR), 0.0), 48.0);
+    base += vec3(0.18, 0.68, 0.95) * pow(max(dot(r, normalize(vec3(-0.78, 0.28, 0.55))), 0.0), 10.0) * 0.65;
+    base += vec3(0.85, 0.56, 0.34) * pow(max(dot(r, RIM_LIGHT_DIR), 0.0), 14.0) * 0.55;
+    base += vec3(0.06, 0.11, 0.16) * exp(-abs(r.y) * 14.0);
+    return base;
+}
+
+float D_GGX(float ndh, float rough) {
+    float a = rough * rough;
+    float a2 = a * a;
+    float d = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / (3.14159265 * d * d + 1e-6);
+}
+
+vec3 pressureFieldColor(float pKpa) {
+    float pos = clamp(pKpa / 12.0, 0.0, 1.5);
+    float neg = clamp(-pKpa / 9.0, 0.0, 1.5);
+    vec3 cPos = mix(vec3(1.00, 0.34, 0.05), vec3(1.00, 0.92, 0.66), smoothstep(0.28, 1.35, pos));
+    vec3 cNeg = mix(vec3(0.08, 0.32, 0.98), vec3(0.22, 0.96, 1.00), smoothstep(0.22, 1.15, neg));
+    return (pKpa >= 0.0) ? (cPos * smoothstep(0.02, 0.85, pos)) : (cNeg * smoothstep(0.02, 0.85, neg));
+}
+
+vec3 shadeTankInterior(vec3 p, vec3 n, uint scenario, uint vizMode) {
+    bool isFloor = (n.y > 0.5);
+    vec3 baseCol = isFloor ? vec3(0.032, 0.044, 0.062) : vec3(0.018, 0.028, 0.044);
+
+    vec3 center = 0.5 * (TANK_MIN + TANK_MAX);
+    baseCol *= (1.18 - 0.38 * length((p - center) / (TANK_MAX - TANK_MIN)));
+
+    // minor 8-cell and major 32-cell grid lines
+    vec2 uv = (abs(n.y) > 0.5) ? p.xz : ((abs(n.x) > 0.5) ? p.zy : p.xy);
+    vec2 gMinor = abs(fract(uv / 8.0 - 0.5) - 0.5) / 0.125;
+    vec2 gMajor = abs(fract(uv / 32.0 - 0.5) - 0.5) / 0.03125;
+    float lineMinor = 1.0 - smoothstep(0.08, 0.28, min(gMinor.x, gMinor.y));
+    float lineMajor = 1.0 - smoothstep(0.14, 0.42, min(gMajor.x, gMajor.y));
+
+    vec3 gridCol = isFloor ? vec3(0.11, 0.19, 0.27) : vec3(0.065, 0.125, 0.185);
+    baseCol += gridCol * (lineMinor * 0.22 + lineMajor * 0.58);
+
+    float ndl = max(dot(n, KEY_LIGHT_DIR), 0.0);
+    float shadow = (vizMode != 3u) ? traceShadow(p + n * 0.4, KEY_LIGHT_DIR, scenario, isFloor ? 12 : 8) : 1.0;
+    vec3 lit = baseCol * (0.48 + 0.85 * ndl * shadow);
+
+    if (isFloor && vizMode != 3u) {
+        float wHere = sampleWaterMass(p + vec3(0.0, 2.0, 0.0));
+        if (wHere > 0.12) {
+            float t = u.simParams.y;
+            float caust = sin(p.x * 0.31 + t * 2.4 + sin(p.z * 0.27 - t * 1.9))
+                        * cos(p.z * 0.35 - t * 2.1 + cos(p.x * 0.23 + t * 1.7));
+            caust = pow(clamp(caust * 0.5 + 0.5, 0.0, 1.0), 4.0);
+            lit += vec3(0.05, 0.34, 0.42) * caust * shadow * smoothstep(0.12, 0.65, wHere) * 0.65;
+        }
+    }
+    return lit;
+}
+
+float tankEdgeFactor(vec3 p, float thickness) {
+    vec3 d = min(abs(p - TANK_MIN), abs(p - TANK_MAX));
+    float edge = min(min(max(d.x, d.y), max(d.x, d.z)), max(d.y, d.z));
+    return 1.0 - smoothstep(thickness * 0.35, thickness, edge);
+}
+
+vec3 worldFromDepth(int px, int py, float zCam, int W, int H) {
+    vec2 ndc = vec2(
+        ((float(px) + 0.5) / float(W)) * 2.0 - 1.0,
+        1.0 - ((float(py) + 0.5) / float(H)) * 2.0
+    );
+    float tanHalf = tan(u.camRight.w * 0.5);
+    vec3 ray = normalize(
+        u.camForward.xyz
+        + u.camRight.xyz * (ndc.x * u.camUp.w * tanHalf)
+        + u.camUp.xyz    * (ndc.y * tanHalf)
+    );
+    return u.camPos.xyz + ray * (zCam / max(dot(ray, u.camForward.xyz), 1e-4));
+}
+
+// Narkowicz ACES filmic approximation
+vec3 acesTonemap(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+float sampleChar(ivec2 px, ivec2 origin, int scale, uint ch) {
+    ivec2 d = px - origin;
+    if (d.x < 0 || d.y < 0 || d.x >= 5 * scale || d.y >= 7 * scale) return 0.0;
+    uint idx = (ch == 124u) ? 62u : ((ch >= 32u && ch <= 93u) ? (ch - 32u) : 0u);
+    uvec2 g = FONT_5X7[idx];
+    int row = d.y / scale;
+    uint bits = (row < 6) ? ((g.x >> uint(row * 5)) & 0x1Fu) : (g.y & 0x1Fu);
+    return ((bits >> uint(4 - (d.x / scale))) & 1u) != 0u ? 1.0 : 0.0;
+}
+
+// draw up to 4 ASCII bytes packed little-endian into a uint (0 terminates early)
+float drawPack4(ivec2 px, inout ivec2 cursor, int scale, uint word) {
+    float hit = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        uint ch = (word >> uint(i * 8)) & 0xFFu;
+        if (ch == 0u) break;
+        if (ch == 32u) {
+            cursor.x += 5 * scale;
+        } else {
+            hit = max(hit, sampleChar(px, cursor, scale, ch));
+            cursor.x += 6 * scale;
+        }
+    }
+    return hit;
+}
+
+float drawFloat(ivec2 px, inout ivec2 cursor, int scale, float val, int intDigits, int fracDigits, bool showSign) {
+    int adv = 6 * scale;
+    float hit = 0.0;
+    bool neg = (val < 0.0);
+    if (showSign || neg) {
+        hit = max(hit, sampleChar(px, cursor, scale, neg ? 45u : 43u));
+        cursor.x += adv;
+    }
+
+    int p10 = 1;
+    for (int i = 0; i < fracDigits; ++i) p10 *= 10;
+    int rounded = int(round(abs(val) * float(p10)));
+    int iPart = rounded / p10;
+    int fPart = rounded % p10;
+
+    int div = 1;
+    for (int i = 1; i < intDigits; ++i) div *= 10;
+    bool started = false;
+    for (int i = 0; i < intDigits; ++i) {
+        int dig = (iPart / div) % 10;
+        if (dig != 0 || started || i == intDigits - 1) {
+            hit = max(hit, sampleChar(px, cursor, scale, uint(48 + dig)));
+            started = true;
+            cursor.x += adv;
+        }
+        div /= 10;
+    }
+    if (fracDigits > 0) {
+        hit = max(hit, sampleChar(px, cursor, scale, 46u));
+        cursor.x += 4 * scale;
+        int fdiv = p10 / 10;
+        for (int i = 0; i < fracDigits; ++i) {
+            hit = max(hit, sampleChar(px, cursor, scale, uint(48 + ((fPart / fdiv) % 10))));
+            cursor.x += adv;
+            fdiv /= 10;
+        }
+    }
+    return hit;
+}
+
+#define P4(A,B,C,D) hit = max(hit, drawPack4(ipx, cur, sc, uint(A) | (uint(B) << 8u) | (uint(C) << 16u) | (uint(D) << 24u)))
+
+vec3 compositeHUD(vec3 col, ivec2 ipx, int W, int H) {
+    if (u.renderParams.w < 0.5) return col;
+
+    // top-left telemetry panel
+    ivec2 c0 = ivec2(24, 22);
+    ivec2 c1 = ivec2(538, 152);
+    if (all(greaterThanEqual(ipx, c0)) && all(lessThanEqual(ipx, c1))) {
+        bool border = (ipx.x == c0.x || ipx.x == c1.x || ipx.y == c0.y || ipx.y == c1.y);
+        col = mix(col, vec3(0.015, 0.024, 0.038), 0.72);
+        if (border) col = mix(col, vec3(0.24, 0.58, 0.78), 0.55);
+        if (ipx.y <= c0.y + 2) col = mix(col, vec3(0.22, 0.86, 0.96), 0.85);
+
+        float hit = 0.0;
+        int sc = 2;
+        ivec2 cur = c0 + ivec2(16, 14);
+        // "VULKAN FLUID + AIR PRESSURE"
+        P4(86,85,76,75); P4(65,78,32,70); P4(76,85,73,68); P4(32,43,32,65);
+        P4(73,82,32,80); P4(82,69,83,83); P4(85,82,69,0);
+        if (hit > 0.5) return mix(col, vec3(0.38, 0.93, 1.0), 0.96);
+
+        hit = 0.0; cur = c0 + ivec2(16, 39);
+        // "8.39M PARTS | 5.24M H2O + 3.15M AIR"
+        hit = max(hit, drawFloat(ipx, cur, sc, float(u.counts.x) * 1e-6, 2, 2, false));
+        P4(77,32,80,65); P4(82,84,83,32); P4(124,32,0,0);
+        hit = max(hit, drawFloat(ipx, cur, sc, float(u.counts.y) * 1e-6, 2, 2, false));
+        P4(77,32,72,50); P4(79,32,43,32);
+        hit = max(hit, drawFloat(ipx, cur, sc, float(u.counts.x - u.counts.y) * 1e-6, 2, 2, false));
+        P4(77,32,65,73); P4(82,0,0,0);
+        if (hit > 0.5) return mix(col, vec3(0.94, 0.97, 1.0), 0.92);
+
+        hit = 0.0; cur = c0 + ivec2(16, 65);
+        // "FPS xxx.x | xx.xx MS | 192X112X112 MG"
+        P4(70,80,83,32);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.timingsA.x, 3, 1, false));
+        P4(32,124,32,0);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.timingsA.y, 2, 2, false));
+        P4(32,77,83,32); P4(124,32,49,57); P4(50,88,49,49); P4(50,88,49,49); P4(50,32,77,71);
+        if (hit > 0.5) return mix(col, vec3(0.55, 0.95, 0.72), 0.92);
+
+        hit = 0.0; sc = 1; cur = c0 + ivec2(16, 93);
+        // "P2G:x.xxMS | MG-SOR:x.xxMS | G2P:x.xxMS | REND:x.xxMS | SORT:x.xx"
+        P4(80,50,71,58);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.timingsA.z, 2, 2, false));
+        P4(77,83,32,124); P4(32,77,71,45); P4(83,79,82,58);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.timingsA.w, 2, 2, false));
+        P4(77,83,32,124); P4(32,71,50,80); P4(58,0,0,0);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.timingsB.x, 2, 2, false));
+        P4(77,83,32,124); P4(32,82,69,78); P4(68,58,0,0);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.timingsB.z, 2, 2, false));
+        P4(77,83,32,124); P4(32,83,79,82); P4(84,58,0,0);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.timingsB.y, 1, 2, false));
+        if (hit > 0.5) return mix(col, vec3(0.74, 0.84, 0.92), 0.90);
+
+        hit = 0.0; sc = 2; cur = c0 + ivec2(16, 109);
+        // "AIR P: +xx.x / -xx.x KPA"
+        P4(65,73,82,32); P4(80,58,32,0);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.hudStats.x, 3, 1, true));
+        P4(32,47,32,0);
+        hit = max(hit, drawFloat(ipx, cur, sc, u.hudStats.y, 3, 1, true));
+        P4(32,75,80,65);
+        if (hit > 0.5) return mix(col, vec3(1.0, 0.78, 0.36), 0.95);
+    }
+
+    // top-right scenario and view badge
+    ivec2 r0 = ivec2(W - 356, 22);
+    ivec2 r1 = ivec2(W - 24, 92);
+    if (all(greaterThanEqual(ipx, r0)) && all(lessThanEqual(ipx, r1))) {
+        bool border = (ipx.x == r0.x || ipx.x == r1.x || ipx.y == r0.y || ipx.y == r1.y);
+        col = mix(col, vec3(0.015, 0.024, 0.038), 0.72);
+        if (border) col = mix(col, vec3(0.24, 0.58, 0.78), 0.55);
+        if (ipx.y <= r0.y + 2) col = mix(col, vec3(1.0, 0.64, 0.22), 0.85);
+
+        float hit = 0.0;
+        int sc = 2;
+        ivec2 cur = r0 + ivec2(14, 15);
+        uint scen = u.flags.x;
+        P4(91, 49u + scen, 93, 32);
+        if (scen == 0u) {
+            P4(68,65,77,32); P4(66,82,69,65); P4(75,32,43,32); P4(65,73,82,32); P4(74,69,84,0);
+        } else if (scen == 1u) {
+            P4(65,73,82,32); P4(66,76,79,87); P4(79,85,84,32); P4(80,76,85,77); P4(69,0,0,0);
+        } else {
+            P4(84,87,73,78); P4(32,74,69,84); P4(32,86,79,82); P4(84,69,88,0);
+        }
+        if (hit > 0.5) return mix(col, vec3(1.0, 0.84, 0.52), 0.95);
+
+        hit = 0.0; cur = r0 + ivec2(14, 42);
+        uint vm = u.flags.y;
+        P4(91,86,93,32);
+        if (vm == 0u) {
+            P4(68,85,65,76); P4(32,80,72,65); P4(83,69,32,80); P4(66,82,0,0);
+        } else if (vm == 1u) {
+            P4(80,82,69,83); P4(83,85,82,69); P4(32,83,76,73); P4(67,69,0,0);
+        } else if (vm == 2u) {
+            P4(70,76,85,73); P4(68,32,79,78); P4(76,89,0,0);
+        } else {
+            P4(65,73,82,32); P4(80,82,69,83); P4(83,85,82,69);
+        }
+        if (hit > 0.5) return mix(col, vec3(0.76, 0.90, 0.98), 0.92);
+    }
+
+    // bottom-left pressure scale legend
+    ivec2 b0 = ivec2(24, H - 62);
+    ivec2 b1 = ivec2(404, H - 22);
+    if (all(greaterThanEqual(ipx, b0)) && all(lessThanEqual(ipx, b1))) {
+        col = mix(col, vec3(0.015, 0.024, 0.038), 0.68);
+        if (ipx.x >= b0.x + 12 && ipx.x <= b1.x - 12 && ipx.y >= b0.y + 8 && ipx.y <= b0.y + 18) {
+            float uBar = float(ipx.x - (b0.x + 12)) / float((b1.x - 12) - (b0.x + 12));
+            vec3 barCol = pressureFieldColor((uBar * 2.0 - 1.0) * 16.0);
+            if (abs(uBar - 0.5) < 0.006) barCol = vec3(0.85);
+            return acesTonemap(barCol * 1.15);
+        }
+        float hit = 0.0;
+        int sc = 1;
+        ivec2 cur = ivec2(b0.x + 12, b0.y + 25);
+        P4(45,49,54,32); P4(75,80,65,32); P4(86,65,67,85); P4(85,77,0,0);
+        cur = ivec2(b0.x + 178, b0.y + 25);
+        P4(48,32,65,84); P4(77,0,0,0);
+        cur = ivec2(b1.x - 102, b0.y + 25);
+        P4(43,49,54,32); P4(75,80,65,32); P4(72,73,71,72);
+        if (hit > 0.5) return mix(col, vec3(0.82, 0.90, 0.96), 0.9);
+    }
+
+    // bottom-right control hints
+    ivec2 h0 = ivec2(W - 504, H - 46);
+    ivec2 h1 = ivec2(W - 24, H - 22);
+    if (all(greaterThanEqual(ipx, h0)) && all(lessThanEqual(ipx, h1))) {
+        col = mix(col, vec3(0.015, 0.024, 0.038), 0.65);
+        float hit = 0.0;
+        int sc = 1;
+        ivec2 cur = h0 + ivec2(10, 9);
+        // "LMB ORBIT | RMB JET | B BLAST | G ZEROG | 1-3 SCENE | V MODE | 100% SHADERS"
+        P4(76,77,66,32); P4(79,82,66,73); P4(84,32,124,32); P4(82,77,66,32);
+        P4(74,69,84,32); P4(124,32,66,32); P4(66,76,65,83); P4(84,32,124,32);
+        P4(71,32,90,69); P4(82,79,71,32); P4(124,32,49,45); P4(51,32,83,67);
+        P4(69,78,69,32); P4(124,32,86,32); P4(77,79,68,69); P4(32,124,32,49);
+        P4(48,48,37,32); P4(83,72,65,68); P4(69,82,83,0);
+        if (hit > 0.5) return mix(col, vec3(0.72, 0.82, 0.92), 0.88);
+    }
+
+    return col;
+}
+
+void main() {
+    int px = int(gl_GlobalInvocationID.x);
+    int py = int(gl_GlobalInvocationID.y);
+    int W = int(u.counts.z);
+    int H = int(u.counts.w);
+    if (px >= W || py >= H) return;
+
+    uint idx = uint(px + py * W);
+    uint scenario = u.flags.x;
+    uint vizMode = u.flags.y;
+
+    vec2 uv = (vec2(float(px), float(py)) + 0.5) / vec2(float(W), float(H));
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float tanHalf = tan(u.camRight.w * 0.5);
+    vec3 ro = u.camPos.xyz;
+    vec3 rd = normalize(
+        u.camForward.xyz
+        + u.camRight.xyz * (ndc.x * u.camUp.w * tanHalf)
+        + u.camUp.xyz    * (ndc.y * tanHalf)
+    );
+    float cosFwd = max(dot(rd, u.camForward.xyz), 1e-4);
+
+    // studio backdrop gradient
+    float radBg = length((uv - vec2(0.5, 0.46)) * vec2(1.4, 1.0));
+    vec3 sceneCol = mix(vec3(0.024, 0.038, 0.060), vec3(0.007, 0.011, 0.019), clamp(radBg * 1.15, 0.0, 1.0));
+    sceneCol += vec3(0.010, 0.022, 0.036) * smoothstep(0.65, 0.0, uv.y);
+
+    vec2 tBox = intersectBox(ro, rd, TANK_MIN, TANK_MAX);
+    bool hitTank = (tBox.y > max(tBox.x, 0.0));
+    float tEntry = max(tBox.x, 0.0);
+    float tExit  = tBox.y;
+    float frontEdgeGlow = 0.0;
+
+    if (hitTank) {
+        vec3 pExit = ro + rd * tExit;
+        vec3 dMin = abs(pExit - TANK_MIN);
+        vec3 dMax = abs(pExit - TANK_MAX);
+        float m = min(min(min(dMin.x, dMax.x), min(dMin.y, dMax.y)), min(dMin.z, dMax.z));
+        vec3 nBack = (m == dMin.x) ? vec3( 1, 0, 0) :
+                     (m == dMax.x) ? vec3(-1, 0, 0) :
+                     (m == dMin.y) ? vec3( 0, 1, 0) :
+                     (m == dMax.y) ? vec3( 0,-1, 0) :
+                     (m == dMin.z) ? vec3( 0, 0, 1) : vec3(0, 0,-1);
+
+        sceneCol = shadeTankInterior(pExit, nBack, scenario, vizMode);
+        sceneCol += vec3(0.16, 0.36, 0.50) * tankEdgeFactor(pExit, 0.72) * 0.45;
+        if (tBox.x > 0.0) frontEdgeGlow = tankEdgeFactor(ro + rd * tBox.x, 0.68);
+    }
+
+    // SDF obstacle shading
+    float tObs = hitTank ? traceObstacle(ro, rd, tEntry, tExit, scenario) : 1e9;
+    float zObsCam = tObs * cosFwd;
+    if (tObs < 1e8) {
+        vec3 pObs = ro + rd * tObs;
+        vec3 nObs = obstacleNormal(pObs, scenario);
+        vec3 V = -rd;
+        float ndl = max(dot(nObs, KEY_LIGHT_DIR), 0.0);
+        float ndr = max(dot(nObs, RIM_LIGHT_DIR), 0.0);
+        float sh = (vizMode != 3u) ? traceShadow(pObs + nObs * 0.5, KEY_LIGHT_DIR, scenario, 8) : 1.0;
+        float ao = clamp((obstacleSDF(pObs + nObs * 2.5, scenario) / 2.5) * 0.5 + 0.5, 0.25, 1.0);
+        float spec = D_GGX(max(dot(nObs, normalize(KEY_LIGHT_DIR + V)), 0.0), 0.26) * 0.28 * ndl * sh;
+        float fres = pow(1.0 - max(dot(nObs, V), 0.0), 4.0);
+
+        sceneCol = vec3(0.085, 0.098, 0.118) * (0.28 * ao + 0.92 * ndl * sh)
+                 + vec3(0.95, 0.96, 1.0) * spec
+                 + vec3(0.18, 0.48, 0.68) * ndr * 0.22
+                 + sampleStudioEnv(reflect(rd, nObs)) * (0.14 + 0.42 * fres) * ao;
+
+        float pObsKpa = samplePressKpa(pObs + nObs * 1.2);
+        sceneCol += pressureFieldColor(pObsKpa) * 0.14 * smoothstep(2.0, 14.0, abs(pObsKpa));
+    }
+
+    float zWater = (vizMode == 3u) ? 1e30 : uintBitsToFloat(rDepthA[idx]);
+    bool hasWater = (zWater < 1e8) && (zWater < zObsCam + 0.25);
+
+    uint p3 = idx * 3u;
+    vec3 airBack  = vec3(rAirBack[p3],  rAirBack[p3 + 1u],  rAirBack[p3 + 2u]);
+    vec3 airFront = vec3(rAirFront[p3], rAirFront[p3 + 1u], rAirFront[p3 + 2u]);
+    float tVolEnd = hitTank ? min(tExit, min(tObs, hasWater ? (zWater / cosFwd) : 1e9)) : 0.0;
+
+    if (hasWater) {
+        vec3 P = worldFromDepth(px, py, zWater, W, H);
+        vec3 V = -rd;
+
+        // one-sided minimum-depth derivatives avoid dark halos at silhouettes
+        float zL = (px > 0)     ? uintBitsToFloat(rDepthA[idx - 1u]) : 1e30;
+        float zR = (px < W - 1) ? uintBitsToFloat(rDepthA[idx + 1u]) : 1e30;
+        float zU = (py > 0)     ? uintBitsToFloat(rDepthA[idx - uint(W)]) : 1e30;
+        float zD = (py < H - 1) ? uintBitsToFloat(rDepthA[idx + uint(W)]) : 1e30;
+
+        float diffL = abs(zWater - zL), diffR = abs(zR - zWater);
+        vec3 ddx = (diffL < 4.5 && diffR < 4.5)
+            ? (worldFromDepth(px + 1, py, zR, W, H) - worldFromDepth(px - 1, py, zL, W, H)) * 0.5
+            : ((diffR < diffL && diffR < 6.0) ? (worldFromDepth(px + 1, py, zR, W, H) - P)
+            : ((diffL < 6.0) ? (P - worldFromDepth(px - 1, py, zL, W, H)) : u.camRight.xyz * 0.25));
+
+        float diffU = abs(zWater - zU), diffD = abs(zD - zWater);
+        vec3 ddy = (diffU < 4.5 && diffD < 4.5)
+            ? (worldFromDepth(px, py - 1, zU, W, H) - worldFromDepth(px, py + 1, zD, W, H)) * 0.5
+            : ((diffU < diffD && diffU < 6.0) ? (worldFromDepth(px, py - 1, zU, W, H) - P)
+            : ((diffD < 6.0) ? (P - worldFromDepth(px, py + 1, zD, W, H)) : u.camUp.xyz * 0.25));
+
+        vec3 N = cross(ddx, ddy);
+        float nLen = length(N);
+        N = (nLen > 1e-6) ? (N / nLen) : V;
+        if (dot(N, V) < 0.0) N = -N;
+
+        uint meta = rSurfMeta[idx];
+        float foam = float((meta >> 8u) & 255u) * (1.0 / 255.0);
+        float pWaterKpa = (float(meta & 255u) * (1.0 / 255.0) - 0.5) / 0.028;
+        float edgeIso = step(3.5, min(diffL, diffR)) + step(3.5, min(diffU, diffD));
+        foam = clamp(foam + edgeIso * 0.14, 0.0, 1.0);
+
+        // Beer-Lambert optical absorption
+        float thick = max(rThick[idx], 0.14);
+        vec3 transmittance = exp(-thick * vec3(0.78, 0.23, 0.088));
+        float selfShadow = traceShadow(P + N * 0.9, KEY_LIGHT_DIR, scenario, 12);
+
+        float ndl = max(dot(N, KEY_LIGHT_DIR), 0.0);
+        float ndu = max(N.y, 0.0);
+        vec3 scatterCol = mix(vec3(0.004, 0.036, 0.115), vec3(0.018, 0.38, 0.50), exp(-thick * 0.24));
+        scatterCol *= (0.22 + 1.05 * ndl * selfShadow + 0.22 * ndu * (0.35 + 0.65 * selfShadow));
+
+        // thin-sheet forward SSS
+        float thinMask = exp(-thick * 0.19);
+        float sssKey = pow(clamp(dot(V, -KEY_LIGHT_DIR + N * 0.52), 0.0, 1.0), 2.8) * thinMask;
+        float sssRim = pow(clamp(dot(V, -RIM_LIGHT_DIR + N * 0.45), 0.0, 1.0), 2.8) * thinMask;
+        vec3 sssCol = vec3(0.04, 0.78, 0.86) * (sssKey * 1.45 + sssRim * 0.70) * (0.35 + 0.65 * selfShadow);
+
+        vec3 softBackAir = airBack / (1.0 + 0.38 * airBack);
+        vec3 refracted = sceneCol * transmittance + softBackAir * mix(vec3(0.38, 0.68, 0.88), vec3(1.0), sqrt(transmittance)) * 1.65;
+        vec3 waterBody = refracted + scatterCol * (1.0 - transmittance * 0.55) + sssCol;
+
+        if (vizMode == 1u) {
+            float pDyn = pWaterKpa - pressToKpa(abs(u.simParams.z) * max(48.0 - P.y, 0.0) * 0.35);
+            waterBody = mix(waterBody, waterBody * 0.62 + pressureFieldColor(pDyn) * 0.75, 0.28 * smoothstep(2.0, 14.0, abs(pDyn)));
+        }
+
+        // Schlick Fresnel and dual-lobe GGX highlights
+        float fresnel = 0.025 + 0.975 * pow(1.0 - max(dot(N, V), 0.0), 4.2);
+        vec3 envRefl = sampleStudioEnv(reflect(-V, N)) * (0.38 + 0.62 * selfShadow);
+
+        float ndhKey = max(dot(N, normalize(KEY_LIGHT_DIR + V)), 0.0);
+        vec3 specCol = vec3(1.30, 1.24, 1.15) * (D_GGX(ndhKey, 0.042) * 0.16 + D_GGX(ndhKey, 0.16) * 0.16) * ndl * selfShadow;
+        float ndhRim = max(dot(N, normalize(RIM_LIGHT_DIR + V)), 0.0);
+        specCol += vec3(0.45, 0.82, 1.0) * D_GGX(ndhRim, 0.12) * 0.18 * max(dot(N, RIM_LIGHT_DIR), 0.0);
+
+        vec3 liquidCol = mix(waterBody, envRefl, clamp(fresnel * 0.95, 0.0, 0.92)) + specCol;
+        vec3 foamAlbedo = vec3(0.86, 0.95, 0.99) * (0.34 + 0.78 * (0.28 + 0.72 * ndl) * selfShadow)
+                        + vec3(0.06, 0.18, 0.28) * (1.0 - ndl);
+        sceneCol = mix(liquidCol, foamAlbedo, smoothstep(0.24, 0.88, foam) * 0.84);
+    }
+
+    // volumetric air pressure field and cutaway isobar slice
+    if (hitTank && vizMode != 2u) {
+        if (vizMode == 1u && abs(rd.z) > 1e-4) {
+            float sliceZ = mix(TANK_MIN.z + 4.0, TANK_MAX.z - 4.0, clamp(u.renderParams.y, 0.05, 0.95));
+            float tSlice = (sliceZ - ro.z) / rd.z;
+            if (tSlice > tEntry && tSlice < tExit) {
+                vec3 ps = ro + rd * tSlice;
+                if (ps.x >= TANK_MIN.x && ps.x <= TANK_MAX.x && ps.y >= TANK_MIN.y && ps.y <= TANK_MAX.y) {
+                    float pk = samplePressKpa(ps);
+                    float isAirS = 1.0 - smoothstep(0.12, 0.55, sampleWaterMass(ps));
+                    float pkVis = mix(pk * 0.72, pk * 2.2, isAirS);
+                    float ringDist = abs(fract(pk * mix(0.5, 1.25, isAirS) + 0.5) - 0.5);
+                    float isobar = (1.0 - smoothstep(0.02, 0.075, ringDist)) * smoothstep(0.4, 2.0, abs(pkVis));
+                    float alphaS = (tSlice < tVolEnd) ? 0.62 : 0.34;
+                    sceneCol = mix(sceneCol, pressureFieldColor(pkVis) * 0.95 + vec3(isobar * 0.58), alphaS * (0.14 + 0.76 * smoothstep(0.35, 7.5, abs(pkVis))));
+
+                    float bd = min(min(ps.x - TANK_MIN.x, TANK_MAX.x - ps.x), min(ps.y - TANK_MIN.y, TANK_MAX.y - ps.y));
+                    sceneCol += vec3(0.45, 0.88, 1.0) * (1.0 - smoothstep(0.25, 0.8, bd)) * 0.45;
+                }
+            }
+        }
+
+        // air-masked schlieren raymarch with interleaved gradient noise dither
+        int volSteps = (vizMode == 3u) ? 32 : 20;
+        float span = max(tVolEnd - tEntry, 0.0);
+        if (span > 1.0) {
+            float dtV = span / float(volSteps);
+            float ign = fract(52.9829189 * fract(0.06711056 * float(px) + 0.00583715 * float(py)));
+            float tV = tEntry + dtV * ign;
+            vec3 volGlow = vec3(0.0);
+            float gainV = (vizMode == 3u) ? 0.024 : ((vizMode == 1u) ? 0.014 : 0.011);
+            for (int i = 0; i < volSteps; ++i) {
+                vec3 q = ro + rd * tV;
+                float airMask = 1.0 - smoothstep(0.08, 0.45, sampleWaterMass(q));
+                if (airMask > 0.01) {
+                    float pk = samplePressKpa(q);
+                    if (abs(pk) > 0.65) {
+                        volGlow += pressureFieldColor(pk * 1.45) * (smoothstep(0.65, 8.5, abs(pk)) * airMask * dtV * gainV);
+                    }
+                }
+                tV += dtV;
+            }
+            sceneCol += volGlow / (1.0 + 0.45 * volGlow);
+        }
+
+        sceneCol += airFront / (1.0 + 0.34 * airFront);
+    }
+
+    // oriented nozzle aperture and jet shock rings
+    for (int ni = 0; ni < 2; ++ni) {
+        vec4 nPos = (ni == 0) ? u.nozzlePos : u.nozzlePos2;
+        vec4 nDir = (ni == 0) ? u.nozzleDir : u.nozzleDir2;
+        if (abs(nDir.w) <= 10.0) continue;
+
+        vec3 nd = normalize(nDir.xyz + vec3(1e-6));
+        float denom = dot(rd, nd);
+        if (abs(denom) <= 0.08) continue;
+
+        vec3 nCol = (nDir.w > 0.0) ? vec3(1.0, 0.58, 0.16) : vec3(0.22, 0.88, 1.0);
+        float tPlane = dot(nPos.xyz - ro, nd) / denom;
+        if (tPlane > 0.0 && tPlane < tExit + 5.0) {
+            float rHit = length((ro + rd * tPlane) - nPos.xyz);
+            float rRing = nPos.w * 0.52;
+            sceneCol += nCol * (exp(-pow((rHit - rRing) * 2.4, 2.0)) * 0.95 + exp(-pow((rHit - rRing * 0.45) * 3.0, 2.0)) * 0.40) * 0.85;
+        }
+        if (nDir.w > 0.0) {
+            for (int ri = 1; ri <= 3; ++ri) {
+                float distA = float(ri) * 7.5 + fract(u.simParams.y * 4.5) * 7.5;
+                vec3 rc = nPos.xyz + nd * distA;
+                float tp = dot(rc - ro, nd) / denom;
+                if (tp > 0.0 && tp < tVolEnd) {
+                    float rh = length((ro + rd * tp) - rc);
+                    float rr = nPos.w * (0.48 + distA * 0.015);
+                    sceneCol += vec3(1.0, 0.78, 0.42) * exp(-pow((rh - rr) * 2.2, 2.0)) * 0.42 * exp(-distA * 0.055);
+                }
+            }
+        }
+    }
+
+    if (hitTank && tBox.x > 0.0) {
+        sceneCol += vec3(0.28, 0.62, 0.82) * frontEdgeGlow * 0.42;
+    }
+
+    vec3 mapped = acesTonemap(sceneCol * 1.08);
+    mapped *= clamp(1.0 - 0.18 * dot(ndc * vec2(0.75, 0.9), ndc * vec2(0.75, 0.9)), 0.72, 1.0);
+    mapped = compositeHUD(mapped, ivec2(px, py), W, H);
+
+    vec3 srgb = mix(mapped * 12.92, 1.055 * pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), mapped));
+    imageStore(outColor, ivec2(px, py), vec4(clamp(srgb, 0.0, 1.0), 1.0));
+}

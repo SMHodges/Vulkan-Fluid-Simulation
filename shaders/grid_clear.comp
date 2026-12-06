@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// clears level 0 P2G accumulators (pc.p0 != 0 also resets velocity and MG pressure)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id < uint(CELLS0)) {
+        gMassW[id] = 0.0;
+        gMassA[id] = 0.0;
+        gMomX[id]  = 0.0;
+        gMomY[id]  = 0.0;
+        gMomZ[id]  = 0.0;
+        if (pc.p0 != 0u) {
+            gPressPrev[id] = 0.0;
+            gCellVel[id]   = vec4(0.0);
+            gVort[id]      = vec4(0.0);
+            gVelX[id]      = 0.0;
+            gVelY[id]      = 0.0;
+            gVelZ[id]      = 0.0;
+            gOldVelX[id]   = 0.0;
+            gOldVelY[id]   = 0.0;
+            gOldVelZ[id]   = 0.0;
+        }
+    }
+    if (pc.p0 != 0u && id < uint(TOTAL_MG)) {
+        mgPress[id] = 0.0;
+        mgRhs[id]   = 0.0;
+    }
+}

@@ -1,0 +1,86 @@
+#version 460
+#extension GL_EXT_shader_atomic_float : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// splat liquid particles into depth, surface metadata, and optical thickness buffers
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    if (u.flags.y == 3u) return; // air-only mode
+
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= u.counts.x) return;
+
+    bool useA = (u.flags.w == 0u);
+    vec4 pm = useA ? posA[id] : posB[id];
+    if (pm.w < 0.0) return;
+
+    vec3 pos = pm.xyz;
+    float zCam = dot(pos - u.camPos.xyz, u.camForward.xyz);
+    if (zCam <= u.camForward.w + 0.5 || zCam > 1400.0) return;
+
+    vec4 clip = u.viewProj * vec4(pos, 1.0);
+    if (clip.w <= 0.0) return;
+    vec2 ndc = clip.xy / clip.w;
+    if (abs(ndc.x) > 1.05 || abs(ndc.y) > 1.05) return;
+
+    int iW = int(u.counts.z);
+    int iH = int(u.counts.w);
+    float sx = (ndc.x * 0.5 + 0.5) * float(iW);
+    float sy = (0.5 - ndc.y * 0.5) * float(iH); // top-left image origin
+
+    int cx = int(floor(sx));
+    int cy = int(floor(sy));
+    if (cx < -5 || cx >= iW + 5 || cy < -5 || cy >= iH + 5) return;
+
+    // smaller radius for high-foam spray so mist reads as fine droplets
+    float foamRaw = clamp(pm.w * 0.55, 0.0, 1.0);
+    float rWorld = mix(0.58, 0.30, smoothstep(0.42, 0.95, foamRaw));
+    float pxScale = u.camPos.w / zCam;
+    float rPxF = rWorld * pxScale;
+    int rPx = clamp(int(ceil(rPxF)), 1, 5);
+
+    if (cx >= 0 && cx < iW && cy >= 0 && cy < iH) {
+        uint cpx = uint(cx + cy * iW);
+        // zoom-invariant Beer-Lambert thickness contribution
+        float thickContrib = 0.036 * (pxScale * pxScale) * u.phaseParams.z * 5.75;
+        atomicAdd(rThick[cpx], min(thickContrib, 0.85));
+
+        // early-Z reject skips vel fetch and sphere loop for deep interior particles
+        if (rDepthA[cpx] < floatBitsToUint(max(zCam - rWorld - 1.25, 0.05))) return;
+    }
+
+    // pack front surface state as (depth16 << 16) | (foam8 << 8) | press8
+    vec4 vp = useA ? velA[id] : velB[id];
+    float foam = clamp(pm.w * 0.52, 0.0, 1.0);
+    float pNorm = clamp(pressToKpa(vp.w) * 0.028 + 0.5, 0.0, 1.0);
+    uint d16 = uint(clamp((zCam / 700.0) * 65535.0, 0.0, 65535.0));
+    uint meta = (d16 << 16u) | (uint(foam * 255.0) << 8u) | uint(pNorm * 255.0);
+
+    float invR2 = 1.0 / max(rPxF * rPxF, 0.85);
+    int x0 = max(cx - rPx, 0);
+    int x1 = min(cx + rPx, iW - 1);
+    int y0 = max(cy - rPx, 0);
+    int y1 = min(cy + rPx, iH - 1);
+
+    for (int py = y0; py <= y1; ++py) {
+        float dy = (float(py) + 0.5) - sy;
+        float dy2 = dy * dy;
+        int row = py * iW;
+        for (int px = x0; px <= x1; ++px) {
+            float dx = (float(px) + 0.5) - sx;
+            float r2 = (dx * dx + dy2) * invR2;
+            if (r2 >= 1.0) continue;
+
+            uint dBits = floatBitsToUint(max(zCam - rWorld * sqrt(1.0 - r2), 0.05));
+            uint idx = uint(row + px);
+            if (dBits < rDepthA[idx]) {
+                if (dBits < atomicMin(rDepthA[idx], dBits)) {
+                    atomicMin(rSurfMeta[idx], meta);
+                }
+            }
+        }
+    }
+}

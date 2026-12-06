@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// in-place red-black Gauss-Seidel SOR smoother
+// solid boundaries use invRho = 0 so no extra wall branches are needed
+// pc.p0 = MG level (0..2), pc.p1 = parity (0 = red, 1 = black), pc.f0 = omega
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+
+void main() {
+    uint level = pc.p0;
+    int parity = int(pc.p1);
+    float omega = pc.f0;
+
+    ivec3 d = mgDims(level);
+    int hx = int(gl_GlobalInvocationID.x);
+    int y  = int(gl_GlobalInvocationID.y);
+    int z  = int(gl_GlobalInvocationID.z);
+
+    // pack half-width X threads directly onto matching checkerboard cells
+    int x = hx * 2 + ((y + z + parity) & 1);
+    if (x >= d.x || y >= d.y || z >= d.z) return;
+
+    int c = mgOffset(level) + cellIdx(x, y, z, d.x, d.y);
+    if (mgSolid[c] > 0.5) return;
+
+    int sy = d.x;
+    int sz = d.x * d.y;
+
+    float aL = (x > 0)       ? mgInvRhoX[c]      : 0.0;
+    float aR = (x < d.x - 1) ? mgInvRhoX[c + 1]  : 0.0;
+    float aB = (y > 0)       ? mgInvRhoY[c]      : 0.0;
+    float aT = (y < d.y - 1) ? mgInvRhoY[c + sy] : 0.0;
+    float aK = (z > 0)       ? mgInvRhoZ[c]      : 0.0;
+    float aF = (z < d.z - 1) ? mgInvRhoZ[c + sz] : 0.0;
+
+    float diag = mgDiagBeta[c] + aL + aR + aB + aT + aK + aF;
+    if (diag < 1e-6) return;
+
+    float sumN = 0.0;
+    if (aL > 0.0) sumN += aL * mgPress[c - 1];
+    if (aR > 0.0) sumN += aR * mgPress[c + 1];
+    if (aB > 0.0) sumN += aB * mgPress[c - sy];
+    if (aT > 0.0) sumN += aT * mgPress[c + sy];
+    if (aK > 0.0) sumN += aK * mgPress[c - sz];
+    if (aF > 0.0) sumN += aF * mgPress[c + sz];
+
+    float pOld = mgPress[c];
+    float pGS  = (mgRhs[c] + sumN) / diag;
+    mgPress[c] = clamp(pOld + omega * (pGS - pOld), -60000.0, 60000.0);
+}
