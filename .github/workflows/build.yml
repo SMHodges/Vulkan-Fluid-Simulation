@@ -1,0 +1,36 @@
+name: Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: fetch glslang
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path tools | Out-Null
+          curl.exe -sSL -f -o tools/glslang.zip https://github.com/KhronosGroup/glslang/releases/download/main-tot/glslang-main-windows-x86_64-release.zip
+          Expand-Archive -Path tools/glslang.zip -DestinationPath tools/glslang -Force
+
+      - name: build
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File build.ps1
+
+      - name: stage files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/build/spv | Out-Null
+          Copy-Item build/vulkan_fluid_8m.exe dist/build/
+          Copy-Item build/spv/*.spv dist/build/spv/
+          Copy-Item run.bat, run_16m.bat, README.md, LICENSE dist/ -ErrorAction SilentlyContinue
+
+      - name: upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-fluid-sim-win64
+          path: dist/
+          if-no-files-found: error
